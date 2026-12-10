@@ -78,11 +78,15 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * trusted, because deserializing them from an untrusted header value has a side
 	 * effect. For example, deserializing a {@code java.lang.Class} loads (and, depending
 	 * on the Jackson version, initializes) the class named by the header value, which is
-	 * not itself subject to the trusted packages check.
+	 * not itself subject to the trusted packages check, and deserializing a
+	 * {@code org.springframework.util.ResizableByteArrayOutputStream} from a number
+	 * allocates a buffer of that size.
 	 * Such headers are returned to the application as a {@link NonTrustedHeaderType}.
 	 */
 	private static final Set<String> UNTRUSTED_TYPES = Set.of(
-					"java.lang.Class"
+					"java.lang.Class",
+					"org.springframework.util.ConcurrentReferenceHashMap",
+					"org.springframework.util.ResizableByteArrayOutputStream"
 			);
 
 	private static final List<String> DEFAULT_TRUSTED_PACKAGES = List.of(
@@ -257,7 +261,13 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * If a class for a non-trusted package is encountered, the header is returned to the
 	 * application with value of type {@link NonTrustedHeaderType}.
 	 * <p>
-	 * {@code java.lang.Class} is never trusted, even if {@code java.lang} or
+	 * A small set of types whose construction allocates memory sized by the header value
+	 * ({@code org.springframework.util.ConcurrentReferenceHashMap} and
+	 * {@code org.springframework.util.ResizableByteArrayOutputStream}) is never trusted,
+	 * even if {@code org.springframework.util} or {@code "*"} is trusted; such headers,
+	 * and arrays of them, are always returned as a {@link NonTrustedHeaderType}.
+	 * <p>
+	 * Similarly, {@code java.lang.Class} is never trusted, even if {@code java.lang} or
 	 * {@code "*"} is trusted, because its header value names another class, which would
 	 * otherwise be loaded without being subject to the trusted packages check; such
 	 * headers, and arrays of them, are always returned as a {@link NonTrustedHeaderType}.
