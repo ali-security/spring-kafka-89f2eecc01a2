@@ -27,12 +27,15 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.apache.kafka.common.header.Header;
 import org.apache.kafka.common.header.Headers;
 import org.apache.kafka.common.header.internals.RecordHeader;
 import org.apache.kafka.common.header.internals.RecordHeaders;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import org.springframework.core.log.LogAccessor;
 import org.springframework.kafka.support.DefaultKafkaHeaderMapper.NonTrustedHeaderType;
@@ -56,6 +59,8 @@ import org.springframework.util.MimeTypeUtils;
  *
  */
 public class DefaultKafkaHeaderMapperTests {
+
+	private static final AtomicBoolean STATIC_INIT_TARGET_INITIALIZED = new AtomicBoolean();
 
 	@Test
 	void testTrustedAndNot() {
@@ -356,6 +361,80 @@ public class DefaultKafkaHeaderMapperTests {
 		mapper.fromHeaders(new MessageHeaders(springHeaders), headers);
 		assertThat(headers.lastHeader(SerializationUtils.KEY_DESERIALIZER_EXCEPTION_HEADER)).isNull();
 		assertThat(headers.lastHeader(SerializationUtils.VALUE_DESERIALIZER_EXCEPTION_HEADER)).isNull();
+	}
+
+	@Test
+	void classTypeIsNeverTrustedByTrustedCheck() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		assertThat(mapper.trusted("java.lang.Class")).isFalse();
+		assertThat(mapper.trusted("[Ljava.lang.Class;")).isFalse();
+		assertThat(mapper.trusted("[[Ljava.lang.Class;")).isFalse();
+		mapper.addTrustedPackages("*");
+		assertThat(mapper.trusted("java.lang.Class")).isFalse();
+		assertThat(mapper.trusted("[Ljava.lang.Class;")).isFalse();
+	}
+
+	@Test
+	void classTypeIsNeverTrusted() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(classHeaders("java.lang.Class", "\"" + StaticInitTarget.class.getName() + "\""), headers);
+		assertThat(headers.get("clazz")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(((NonTrustedHeaderType) headers.get("clazz")).getUntrustedType()).isEqualTo("java.lang.Class");
+		assertThat(STATIC_INIT_TARGET_INITIALIZED).isFalse();
+	}
+
+	@Test
+	void classTypeNotTrustedEvenWithWildcard() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		mapper.addTrustedPackages("*");
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(classHeaders("java.lang.Class", "\"" + StaticInitTarget.class.getName() + "\""), headers);
+		assertThat(headers.get("clazz")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(STATIC_INIT_TARGET_INITIALIZED).isFalse();
+	}
+
+	@ParameterizedTest
+	@ValueSource(strings = { "[Ljava.lang.Class;", "[[Ljava.lang.Class;" })
+	void classArrayTypesAreNeverTrusted(String type) {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		String value = "\"" + StaticInitTarget.class.getName() + "\"";
+		value = type.startsWith("[[") ? "[[" + value + "]]" : "[" + value + "]";
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(classHeaders(type, value), headers);
+		assertThat(headers.get("clazz")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(STATIC_INIT_TARGET_INITIALIZED).isFalse();
+	}
+
+	@Test
+	void classTypeViaNonTrustedHeaderTypeIsNeverTrusted() {
+		DefaultKafkaHeaderMapper mapper = new DefaultKafkaHeaderMapper();
+		mapper.addTrustedPackages("*");
+		NonTrustedHeaderType upstream = new NonTrustedHeaderType(
+				("\"" + StaticInitTarget.class.getName() + "\"").getBytes(StandardCharsets.UTF_8), "java.lang.Class");
+		Headers recordHeaders = new RecordHeaders();
+		mapper.fromHeaders(new MessageHeaders(Collections.singletonMap("clazz", upstream)), recordHeaders);
+		Map<String, Object> headers = new HashMap<>();
+		mapper.toHeaders(recordHeaders, headers);
+		assertThat(headers.get("clazz")).isInstanceOf(NonTrustedHeaderType.class);
+		assertThat(((NonTrustedHeaderType) headers.get("clazz")).getUntrustedType()).isEqualTo("java.lang.Class");
+		assertThat(STATIC_INIT_TARGET_INITIALIZED).isFalse();
+	}
+
+	private static RecordHeaders classHeaders(String type, String value) {
+		RecordHeaders recordHeaders = new RecordHeaders();
+		recordHeaders.add(new RecordHeader(DefaultKafkaHeaderMapper.JSON_TYPES,
+				("{\"clazz\":\"" + type + "\"}").getBytes(StandardCharsets.UTF_8)));
+		recordHeaders.add(new RecordHeader("clazz", value.getBytes(StandardCharsets.UTF_8)));
+		return recordHeaders;
+	}
+
+	static class StaticInitTarget {
+
+		static {
+			STATIC_INIT_TARGET_INITIALIZED.set(true);
+		}
+
 	}
 
 	public static final class Foo {
