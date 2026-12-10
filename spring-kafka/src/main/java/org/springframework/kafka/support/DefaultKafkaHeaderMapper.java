@@ -78,16 +78,25 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * trusted, because deserializing them from an untrusted header value has a side
 	 * effect. For example, deserializing a {@code java.lang.Class} loads (and, depending
 	 * on the Jackson version, initializes) the class named by the header value, which is
-	 * not itself subject to the trusted packages check, and deserializing a
+	 * not itself subject to the trusted packages check, deserializing a
 	 * {@code org.springframework.util.ResizableByteArrayOutputStream} from a number
-	 * allocates a buffer of that size.
+	 * allocates a buffer of that size, and constructing a {@code java.util.Timer}
+	 * starts a new thread.
 	 * Such headers are returned to the application as a {@link NonTrustedHeaderType}.
 	 */
 	private static final Set<String> UNTRUSTED_TYPES = Set.of(
 					"java.lang.Class",
+					"java.util.Timer",
 					"org.springframework.util.ConcurrentReferenceHashMap",
 					"org.springframework.util.ResizableByteArrayOutputStream"
 			);
+
+	/**
+	 * The maximum number of array dimensions in a trusted header type; the JVM does not
+	 * allow more than 255. Resolving a type with more dimensions than this is rejected
+	 * because it can exhaust the stack of the consumer thread.
+	 */
+	private static final int MAX_ARRAY_DIMENSIONS = 255;
 
 	private static final List<String> DEFAULT_TRUSTED_PACKAGES = List.of(
 					"java.lang",
@@ -267,6 +276,10 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 	 * even if {@code org.springframework.util} or {@code "*"} is trusted; such headers,
 	 * and arrays of them, are always returned as a {@link NonTrustedHeaderType}.
 	 * <p>
+	 * Likewise, {@code java.util.Timer}, whose construction starts a new thread, is never
+	 * trusted, even if {@code java.util} or {@code "*"} is trusted; such headers, and
+	 * arrays of them, are always returned as a {@link NonTrustedHeaderType}.
+	 * <p>
 	 * Similarly, {@code java.lang.Class} is never trusted, even if {@code java.lang} or
 	 * {@code "*"} is trusted, because its header value names another class, which would
 	 * otherwise be loaded without being subject to the trusted packages check; such
@@ -441,10 +454,42 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 		if (TRUSTED_ARRAY_TYPES.contains(requestedType)) {
 			return true;
 		}
-		if (UNTRUSTED_TYPES.contains(elementTypeName(requestedType))) {
+		String type = requestedType;
+		int start = 0;
+		int end = type.length();
+		int dimensions = 0;
+		// Reduce the type to its element class name between start and end, counting the
+		// array dimensions. Both array notations are accepted (and resolved by
+		// ClassUtils.forName), e.g. "[[Ljava.lang.String;" and "java.lang.String[][]".
+		// Leading '[' characters (JVM notation)
+		while (start < end && type.charAt(start) == '[') {
+			start++;
+			dimensions++;
+		}
+		// The "L...;" wrapper of an object element type in JVM notation
+		if (start < end && type.charAt(start) == 'L' && type.charAt(end - 1) == ';') {
+			start++;
+			end--;
+		}
+		// Trailing "[]" pairs (source notation); stop before the element name would be empty
+		while (end - 2 > start && type.charAt(end - 2) == '[' && type.charAt(end - 1) == ']') {
+			end -= 2;
+			dimensions++;
+		}
+		if (dimensions > MAX_ARRAY_DIMENSIONS) {
 			return false;
 		}
-		String type = requestedType.startsWith("[") ? requestedType.substring(2) : requestedType;
+		if (start > 0 || end < type.length()) {
+			type = type.substring(start, end);
+		}
+		// A '[' left in the element name (e.g. a nested "[L[[...;" wrapper) was not counted
+		// as an array dimension above, but ClassUtils.forName would still recurse on it
+		if (type.indexOf('[') >= 0) {
+			return false;
+		}
+		if (UNTRUSTED_TYPES.contains(type)) {
+			return false;
+		}
 		if (!this.trustedPackages.isEmpty()) {
 			int lastDot = type.lastIndexOf('.');
 			if (lastDot < 0) {
@@ -459,21 +504,6 @@ public class DefaultKafkaHeaderMapper extends AbstractKafkaHeaderMapper {
 			return false;
 		}
 		return true;
-	}
-
-	private static String elementTypeName(String requestedType) {
-		int dims = 0;
-		while (dims < requestedType.length() && requestedType.charAt(dims) == '[') {
-			dims++;
-		}
-		if (dims == 0) {
-			return requestedType;
-		}
-		String element = requestedType.substring(dims);
-		if (element.startsWith("L") && element.endsWith(";")) {
-			return element.substring(1, element.length() - 1);
-		}
-		return element;
 	}
 
 
